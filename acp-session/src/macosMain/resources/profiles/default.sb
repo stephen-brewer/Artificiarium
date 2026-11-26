@@ -1,0 +1,54 @@
+(version 1)
+(deny default)
+
+(allow process-exec)
+(allow process-fork)
+(allow process-info*
+    (target same-sandbox)
+)
+(allow signal
+    (target same-sandbox)
+)
+(allow sysctl-read)
+
+(allow mach-lookup
+    (global-name "com.apple.system.opendirectoryd.libinfo")
+    (global-name "com.apple.system.opendirectoryd.membership")
+    (global-name "com.apple.system.DirectoryService.libinfo_v1")
+    (global-name "com.apple.system.DirectoryService.membership_v1")
+)
+
+(allow file-read*)
+(deny file-read*
+    (subpath "/Users")
+)
+(allow file-read-metadata
+    (subpath "/Users")
+)
+(allow file-read-data
+    (literal "/Users")
+)
+(allow file-read*
+    (subpath (param "HOME"))
+)
+
+(deny file-write*)
+(allow file-write*
+    (subpath (param "HOME"))
+    (subpath (param "TMPDIR"))
+    (literal "/dev/null")
+)
+
+(deny network*)
+(allow network-outbound
+    (remote ip "localhost:*")
+    (local unix-socket)
+)
+(allow network-bind
+    (local ip "localhost:*")
+    (local unix-socket)
+)
+(allow network-inbound
+    (local ip "localhost:*")
+    (local unix-socket)
+)

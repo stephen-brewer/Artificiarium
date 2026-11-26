@@ -1,0 +1,201 @@
+#!/bin/bash
+
+readonly ACCOUNT=_artificiarium
+readonly CLIENT_GROUP=artifici
+readonly LABEL=acp-sandboxd
+readonly LIBEXEC_DIR=/usr/local/libexec/acp-sandbox
+readonly PLIST=/Library/LaunchDaemons/acp-sandboxd.plist
+readonly CONFIG=/usr/local/etc/acp-sandboxd.jsonc
+readonly SOCKET=/var/run/acp-sandboxd.sock
+readonly DEFAULT_CONFIG='{ "allowedGroup": "artifici", "acpSessionPath": "/opt/homebrew/bin/acp-session", "projectsRoot": "/Users/artificiarium/workspace", "env": { "PATH": "/usr/bin:/bin" } }'
+
+log() { printf '%s\n' "acp-sandboxd-setup: $*"; }
+die() { printf '%s\n' "acp-sandboxd-setup: ERROR: $*" >&2; exit 1; }
+
+usage() {
+  printf '%s\n' "usage: sudo acp-sandboxd-setup" \
+    "  Installs or updates the acp-sandboxd service from the Homebrew keg. Takes no arguments. Run it as root."
+}
+
+parse_args() {
+  case $# in
+    0) return 0 ;;
+    1) case "$1" in -h|--help) usage; exit 0 ;; esac ;;
+  esac
+  usage >&2
+  exit 2
+}
+
+require_root() {
+  [[ "$(id -u)" -eq 0 ]] || die "must run as root (use sudo); nothing was changed"
+}
+
+keg_service_dir() {
+  local keg
+  keg="$(cd "$(dirname "$1")/.." 2>/dev/null && pwd -P)" || die "cannot find the keg from the script path '$1'"
+  printf '%s\n' "$keg/service"
+}
+
+require_keg_files() {
+  local name
+  for name in acp-sandboxd acp-sandboxd-uninstall; do
+    [[ -f "$1/$name" && -x "$1/$name" ]] || die "$1/$name is missing or not executable; reinstall the package"
+  done
+  [[ -f "$1/acp-sandboxd.plist.template" ]] || die "$1/acp-sandboxd.plist.template is missing; reinstall the package"
+}
+
+require_account_and_group() {
+  local missing=""
+  dscl . -read "/Users/$ACCOUNT" >/dev/null 2>&1 || missing="$missing account $ACCOUNT;"
+  dscl . -read "/Groups/$CLIENT_GROUP" >/dev/null 2>&1 || missing="$missing group $CLIENT_GROUP;"
+  [[ -z "$missing" ]] && return 0
+  {
+    printf '%s\n' "acp-sandboxd-setup: ERROR: missing:${missing%;}"
+    printf '%s\n' "  Nothing was changed. This script does not create the account or the group."
+    printf '%s\n' "  Create them with 'sudo scripts/user-account.sh create' from a checkout of the artificiarium"
+    printf '%s\n' "  repository, then run this script again."
+  } >&2
+  exit 1
+}
+
+group_gid() {
+  local gid
+  gid="$(dscl . -read "/Groups/$CLIENT_GROUP" PrimaryGroupID | awk '{print $2}')" || true
+  [[ "$gid" =~ ^[0-9]+$ ]] || die "cannot read the numeric gid of group $CLIENT_GROUP (got '$gid')"
+  printf '%s\n' "$gid"
+}
+
+check_config() {
+  local owner mode
+  [[ -f "$1" && ! -L "$1" ]] || die "$1 is not a regular file, and the daemon refuses it. Nothing was changed."
+  owner="$(stat -f %u "$1")"
+  mode="$(stat -f %Lp "$1")"
+  [[ "$owner" == 0 ]] || die "$1 is owned by uid $owner, not root, and the daemon refuses it. Nothing was changed."
+  (( (8#$mode & 022) == 0 )) || die "$1 is writable by group or others (mode $mode), and the daemon refuses it. Nothing was changed."
+}
+
+render_plist() {
+  [[ "$2" =~ ^[0-9]+$ ]] || die "bad gid '$2'"
+  sed "s|<integer>__ARTIFICI_GID__</integer>|<integer>$2</integer>|" "$1"
+}
+
+check_rendered_plist() {
+  plutil -lint "$1" >/dev/null || die "the rendered plist is not a valid property list"
+  grep -qF "<integer>$2</integer>" "$1" || die "the rendered plist does not hold gid $2"
+  if grep -qF "$3" "$1" || grep -qF /Cellar/ "$1"; then
+    die "the rendered plist holds a Homebrew path; the service must not depend on the keg"
+  fi
+}
+
+job_loaded() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+
+job_running() {
+  local out
+  out="$(launchctl print "system/$LABEL" 2>/dev/null)" || return 1
+  [[ "$out" == *"state = running"* ]]
+}
+
+unload_job() {
+  local i
+  job_loaded || return 0
+  log "unloading the loaded job"
+  launchctl bootout "system/$LABEL" || true
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    job_loaded || return 0
+    sleep 0.5
+  done
+  die "the job is still loaded after bootout. Nothing else was changed."
+}
+
+load_job() {
+  local i
+  for i in 1 2 3 4 5; do
+    launchctl bootstrap system "$PLIST" && return 0
+    sleep 1
+  done
+  die "launchctl bootstrap system $PLIST failed"
+}
+
+install_libexec() {
+  rm -rf "$LIBEXEC_DIR"
+  mkdir -p "$(dirname "$LIBEXEC_DIR")"
+  install -d -o root -g wheel -m 755 "$LIBEXEC_DIR"
+  install -o root -g wheel -m 755 "$1/acp-sandboxd" "$LIBEXEC_DIR/acp-sandboxd"
+  install -o root -g wheel -m 755 "$1/acp-sandboxd-uninstall" "$LIBEXEC_DIR/acp-sandboxd-uninstall"
+}
+
+install_plist() {
+  install -o root -g wheel -m 644 "$1" "$PLIST"
+}
+
+install_default_config() {
+  local tmp
+  mkdir -p "$(dirname "$1")"
+  tmp="$(mktemp "$1.XXXXXX")"
+  printf '%s\n' "$DEFAULT_CONFIG" > "$tmp"
+  chown root:wheel "$tmp"
+  chmod 644 "$tmp"
+  mv "$tmp" "$1"
+}
+
+verify_service() {
+  local i failed=0 found
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    job_running && break
+    sleep 1
+  done
+  if job_running; then
+    log "PASS: job $LABEL is loaded and running"
+  else
+    log "FAIL: job $LABEL is not running (launchctl print system/$LABEL; log show --last 5m --predicate 'subsystem == \"acp-sandboxd\"')"
+    failed=1
+  fi
+  found="$(stat -f '%Sg %Sp' "$SOCKET" 2>/dev/null || true)"
+  if [[ "$found" == "$CLIENT_GROUP srw-rw----" ]]; then
+    log "PASS: $SOCKET has group $CLIENT_GROUP and mode srw-rw----"
+  else
+    log "FAIL: $SOCKET is '${found:-missing}', expected '$CLIENT_GROUP srw-rw----'"
+    failed=1
+  fi
+  return "$failed"
+}
+
+main() {
+  local service gid rendered
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  umask 022
+  parse_args "$@"
+  require_root
+
+  service="$(keg_service_dir "$0")"
+  require_keg_files "$service"
+  require_account_and_group
+  gid="$(group_gid)"
+  if [[ -e "$CONFIG" || -L "$CONFIG" ]]; then check_config "$CONFIG"; fi
+  rendered="$(mktemp -t acp-sandboxd-plist)"
+  trap "rm -f '$rendered'" EXIT
+  render_plist "$service/acp-sandboxd.plist.template" "$gid" > "$rendered"
+  check_rendered_plist "$rendered" "$gid" "$service"
+
+  unload_job
+  install_libexec "$service"
+  log "installed the daemon and the uninstall script in $LIBEXEC_DIR"
+  install_plist "$rendered"
+  log "installed $PLIST (group $CLIENT_GROUP, gid $gid)"
+  if [[ -e "$CONFIG" ]]; then
+    log "kept the existing $CONFIG"
+  else
+    install_default_config "$CONFIG"
+    log "wrote $CONFIG"
+  fi
+  load_job
+  log "loaded the job $LABEL"
+
+  verify_service || die "the service did not come up as expected; see the FAIL lines above"
+  log "done"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+fi

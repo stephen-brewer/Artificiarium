@@ -1,0 +1,119 @@
+#!/bin/bash
+
+readonly LABEL=acp-sandboxd
+readonly LIBEXEC_DIR=/usr/local/libexec/acp-sandbox
+readonly PLIST=/Library/LaunchDaemons/acp-sandboxd.plist
+readonly SOCKET=/var/run/acp-sandboxd.sock
+
+log() { printf '%s\n' "acp-sandboxd-uninstall: $*"; }
+die() { printf '%s\n' "acp-sandboxd-uninstall: ERROR: $*" >&2; exit 1; }
+
+usage() {
+  printf '%s\n' "usage: sudo acp-sandboxd-uninstall [--purge]" \
+    "  Removes the acp-sandboxd service: the launchd job, the plist, the socket and $LIBEXEC_DIR." \
+    "  Keeps the config, the run directory, the account _artificiarium, its home and the group artifici." \
+    "  --purge is not implemented yet."
+}
+
+parse_args() {
+  case $# in
+    0) return 0 ;;
+    1)
+      case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --purge) printf '%s\n' "acp-sandboxd-uninstall: --purge: Not implemented yet. Nothing was changed." >&2; exit 1 ;;
+      esac
+      ;;
+  esac
+  usage >&2
+  exit 2
+}
+
+require_root() {
+  [[ "$(id -u)" -eq 0 ]] || die "must run as root (use sudo); nothing was changed"
+}
+
+job_loaded() { launchctl print "system/$LABEL" >/dev/null 2>&1; }
+
+exists() { [[ -e "$1" || -L "$1" ]]; }
+
+anything_installed() {
+  job_loaded || exists "$PLIST" || exists "$SOCKET" || exists "$LIBEXEC_DIR"
+}
+
+job_pid() {
+  launchctl print "system/$LABEL" 2>/dev/null \
+    | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\)[[:space:]]*$/\1/p' | head -n 1 || true
+}
+
+unload_job() {
+  local i pid
+  job_loaded || return 0
+  pid="$(job_pid)"
+  log "unloading the loaded job${pid:+ (pid $pid)}"
+  launchctl bootout "system/$LABEL" || true
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    job_loaded || break
+    sleep 0.5
+  done
+  job_loaded && die "the job is still loaded after bootout. Nothing else was changed."
+  [[ -n "$pid" ]] || return 0
+  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      log "the daemon process $pid has exited"
+      return 0
+    fi
+    sleep 0.5
+  done
+  die "the job is unloaded, but process $pid is still running. The plist, the socket and $LIBEXEC_DIR were not touched."
+}
+
+remove_files() {
+  rm -f "$PLIST" "$SOCKET"
+  rm -rf "$LIBEXEC_DIR"
+}
+
+verify_removed() {
+  local failed=0 path
+  if job_loaded; then
+    log "FAIL: launchctl print system/$LABEL still finds the job"
+    failed=1
+  else
+    log "PASS: launchctl print system/$LABEL reports no such service"
+  fi
+  for path in "$PLIST" "$SOCKET" "$LIBEXEC_DIR"; do
+    if exists "$path"; then
+      log "FAIL: $path is still there"
+      failed=1
+    else
+      log "PASS: $path is gone"
+    fi
+  done
+  return "$failed"
+}
+
+main() {
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin
+  umask 022
+  parse_args "$@"
+  require_root
+
+  if ! anything_installed; then
+    log "nothing is installed (no job, no plist, no socket, no $LIBEXEC_DIR); nothing to do"
+    return 0
+  fi
+
+  unload_job
+  remove_files
+  log "removed $PLIST, $SOCKET and $LIBEXEC_DIR"
+  log "kept /usr/local/etc/acp-sandboxd.jsonc, /var/run/acp-sandboxd, the account _artificiarium, its home and the group artifici"
+
+  verify_removed || die "the service was not removed as expected; see the FAIL lines above"
+  log "done"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  set -euo pipefail
+  main "$@"
+  exit 0
+fi

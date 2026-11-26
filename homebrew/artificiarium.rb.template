@@ -1,0 +1,34 @@
+class Artificiarium < Formula
+  desc "ACP sandbox client and the daemon that runs agents under a separate account"
+  url "file://__TARBALL_PATH__"
+  version "__VERSION__"
+  sha256 "__SHA256__"
+
+  depends_on :macos
+  depends_on arch: :arm64
+
+  def install
+    bin.install "bin/acp-sbx", "bin/acp-session"
+    libexec.install "libexec/acp-sandboxd-setup"
+    prefix.install "service"
+  end
+
+  def caveats
+    <<~EOS
+      Homebrew installed the files only. To install or update the service, run as root:
+        sudo #{opt_libexec}/acp-sandboxd-setup
+      Run it again after every install and upgrade.
+    EOS
+  end
+
+  test do
+    assert_predicate bin/"acp-sbx", :executable?
+    assert_predicate bin/"acp-session", :executable?
+    assert_predicate libexec/"acp-sandboxd-setup", :executable?
+    files = Dir[prefix/"service/*"]
+    assert_equal 3, files.length
+    files.each do |f|
+      refute_includes File.binread(f), HOMEBREW_CELLAR.to_s, "#{f} holds a Cellar path"
+    end
+  end
+end

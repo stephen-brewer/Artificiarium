@@ -1,0 +1,16 @@
+headers = sandbox.h
+---
+extern int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **errorbuf);
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+static inline int session_sandbox_apply(const char *profile, const char *const *parameters, char **error) {
+    return sandbox_init_with_parameters(profile, 0, parameters, error);
+}
+
+static inline void session_sandbox_free_error(char *error) {
+    sandbox_free_error(error);
+}
+
+#pragma clang diagnostic pop

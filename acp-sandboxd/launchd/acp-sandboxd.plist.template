@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>acp-sandboxd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/acp-sandbox/acp-sandboxd</string>
+    </array>
+    <key>UserName</key>
+    <string>_artificiarium</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>Sockets</key>
+    <dict>
+        <key>Listener</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>/var/run/acp-sandboxd.sock</string>
+            <key>SockPathMode</key>
+            <integer>432</integer>
+            <key>SockPathGroup</key>
+            <integer>__ARTIFICI_GID__</integer>
+        </dict>
+    </dict>
+</dict>
+</plist>

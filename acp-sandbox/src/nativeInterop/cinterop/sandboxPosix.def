@@ -1,0 +1,67 @@
+headers = sys/socket.h sysexits.h errno.h unistd.h os/log.h sys/event.h fcntl.h sys/ioctl.h
+---
+static inline size_t sbx_cmsg_space(size_t len) { return CMSG_SPACE(len); }
+static inline size_t sbx_cmsg_len(size_t len) { return CMSG_LEN(len); }
+static inline struct cmsghdr *sbx_cmsg_firsthdr(struct msghdr *msg) { return CMSG_FIRSTHDR(msg); }
+static inline unsigned char *sbx_cmsg_data(struct cmsghdr *cmsg) { return CMSG_DATA(cmsg); }
+static inline struct cmsghdr *sbx_cmsg_nxthdr(struct msghdr *msg, struct cmsghdr *cmsg) { return CMSG_NXTHDR(msg, cmsg); }
+
+static inline int sbx_bytes_waiting(int fd) {
+    int waiting = 0;
+    return ioctl(fd, FIONREAD, &waiting) == 0 ? waiting : -1;
+}
+
+static inline int sbx_ex_usage(void) { return EX_USAGE; }
+static inline int sbx_ex_noinput(void) { return EX_NOINPUT; }
+static inline int sbx_ex_unavailable(void) { return EX_UNAVAILABLE; }
+static inline int sbx_ex_software(void) { return EX_SOFTWARE; }
+static inline int sbx_ex_oserr(void) { return EX_OSERR; }
+static inline int sbx_ex_protocol(void) { return EX_PROTOCOL; }
+static inline int sbx_ex_noperm(void) { return EX_NOPERM; }
+
+static inline os_log_t sbx_log_create(const char *subsystem, const char *category) {
+    return os_log_create(subsystem, category);
+}
+
+static inline void sbx_log(os_log_t log, int level, const char *message) {
+    os_log_type_t type = OS_LOG_TYPE_DEFAULT;
+    switch (level) {
+        case 0: type = OS_LOG_TYPE_DEBUG; break;
+        case 1: type = OS_LOG_TYPE_INFO; break;
+        case 3: type = OS_LOG_TYPE_ERROR; break;
+        case 4: type = OS_LOG_TYPE_FAULT; break;
+        default: break;
+    }
+    os_log_with_type(log, type, "%{public}s", message);
+}
+
+static inline int sbx_kq_open(void) {
+    int kq = kqueue();
+    if (kq >= 0) fcntl(kq, F_SETFD, FD_CLOEXEC);
+    return kq;
+}
+
+static inline int sbx_kq_register(int kq, int fd, int forWrite, int oneshot) {
+    struct kevent change;
+    EV_SET(&change, (uintptr_t)fd, forWrite ? EVFILT_WRITE : EVFILT_READ, oneshot ? (EV_ADD | EV_ONESHOT) : EV_ADD, 0, 0, NULL);
+    return kevent(kq, &change, 1, NULL, 0, NULL);
+}
+
+static inline int sbx_kq_unregister(int kq, int fd, int forWrite) {
+    struct kevent change;
+    EV_SET(&change, (uintptr_t)fd, forWrite ? EVFILT_WRITE : EVFILT_READ, EV_DELETE, 0, 0, NULL);
+    return kevent(kq, &change, 1, NULL, 0, NULL);
+}
+
+static inline int sbx_kq_wait(int kq, int max, int *fds, int *forWrite, long *data, int *eof) {
+    struct kevent events[16];
+    if (max > 16) max = 16;
+    int n = kevent(kq, NULL, 0, events, max, NULL);
+    for (int i = 0; i < n; i++) {
+        fds[i] = (int)events[i].ident;
+        forWrite[i] = events[i].filter == EVFILT_WRITE;
+        data[i] = (long)events[i].data;
+        eof[i] = (events[i].flags & EV_EOF) != 0;
+    }
+    return n;
+}

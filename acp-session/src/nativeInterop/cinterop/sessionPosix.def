@@ -1,0 +1,21 @@
+headers = spawn.h os/log.h crt_externs.h
+---
+static inline os_log_t sbx_log_create(const char *subsystem, const char *category) {
+    return os_log_create(subsystem, category);
+}
+
+static inline void sbx_log(os_log_t log, int level, const char *message) {
+    os_log_type_t type = OS_LOG_TYPE_DEFAULT;
+    switch (level) {
+        case 0: type = OS_LOG_TYPE_DEBUG; break;
+        case 1: type = OS_LOG_TYPE_INFO; break;
+        case 3: type = OS_LOG_TYPE_ERROR; break;
+        case 4: type = OS_LOG_TYPE_FAULT; break;
+        default: break;
+    }
+    os_log_with_type(log, type, "%{public}s", message);
+}
+
+static inline char **session_environ(void) {
+    return *_NSGetEnviron();
+}

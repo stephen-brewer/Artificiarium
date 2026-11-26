@@ -1,0 +1,584 @@
+package com.agentclientprotocol.agent
+
+import com.agentclientprotocol.annotations.UnstableApi
+import com.agentclientprotocol.client.ClientInfo
+import com.agentclientprotocol.common.ClientSessionOperations
+import com.agentclientprotocol.common.Event
+import com.agentclientprotocol.common.SessionCreationParameters
+import com.agentclientprotocol.model.*
+import com.agentclientprotocol.protocol.*
+import com.agentclientprotocol.util.SequenceToPaginatedResponseAdapter
+import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.atomicfu.atomic
+import kotlinx.atomicfu.update
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
+
+private val logger = KotlinLogging.logger {}
+
+/**
+ * Represents an Agent that handles protocol requests and manages sessions.
+ *
+ * The `Agent` class is responsible for setting up request and notification handlers
+ * using the provided `protocol`. It handles session creation, loading, and operations
+ * based on client requests. Additionally, it manages client-specific information and
+ * ensures proper session lifecycle management.
+ *
+ * This class serves protocol version 1. Version 2 is a separate
+ * [com.agentclientprotocol.agent.v2.Agent]: a connection speaks one version, decided by which of the two
+ * was put on it, and the two never share a connection because they claim the same handler names.
+ *
+ * @property protocol The protocol instance used to set up communication handlers.
+ * @property agentSupport An `AgentSupport` instance used for executing core agent operations such as session creation and authentication.
+ */
+public class Agent(
+    public val protocol: Protocol,
+    private val agentSupport: AgentSupport,
+) {
+
+    internal open class BaseSessionWrapper(
+        val agent: Agent,
+        val protocol: Protocol
+    ) {
+        internal suspend fun <T> executeWithSession(block: suspend () -> T): T {
+            return withContext(this.asContextElement()) {
+                return@withContext block()
+            }
+        }
+    }
+
+    internal class SessionWrapper(
+        agent: Agent,
+        val agentSession: AgentSession,
+        val clientOperations: ClientSessionOperations,
+        protocol: Protocol
+    ) : BaseSessionWrapper(agent, protocol) {
+        private class PromptSession(val promptJob: Job) {
+            /**
+             * The number of cancels still running for this turn, or [ANSWERING] once the turn has passed the wait for
+             * them and is about to answer.
+             */
+            private val runningCancels = MutableStateFlow(0)
+
+            private val _isCancelRequested = atomic(false)
+
+            /**
+             * Whether a `session/cancel` targeted this turn before it started answering.
+             */
+            val isCancelRequested: Boolean get() = _isCancelRequested.value
+
+            /**
+             * Registers a cancel for this turn. Returns `false` if the turn is already answering.
+             */
+            fun startCancel(): Boolean {
+                val started = runningCancels.getAndUpdate { if (it == ANSWERING) it else it + 1 } != ANSWERING
+                if (started) _isCancelRequested.value = true
+                return started
+            }
+
+            fun finishCancel() {
+                runningCancels.update { it - 1 }
+            }
+
+            /**
+             * Suspends until no cancel is running for this turn, then marks the turn as answering.
+             */
+            suspend fun awaitCancels() {
+                while (!runningCancels.compareAndSet(0, ANSWERING)) {
+                    runningCancels.first { it == 0 }
+                }
+            }
+
+            private companion object {
+                const val ANSWERING = -1
+            }
+        }
+
+        private val _activePrompt = atomic<PromptSession?>(null)
+
+        @OptIn(UnstableApi::class)
+        suspend fun prompt(content: List<ContentBlock>, _meta: JsonElement? = null): PromptResponse {
+            var response: PromptResponse? = null
+            var failure: Throwable? = null
+            return coroutineScope {
+                val promptJob = launch(start = CoroutineStart.LAZY) {
+                    /*
+                     * Keep a failure inside the turn's job, so a failed turn still waits for running cancels and a
+                     * cancel can still decide its answer.
+                     */
+                    try {
+                        agentSession.prompt(content, _meta).collect { event ->
+                            when (event) {
+                                is Event.PromptResponseEvent -> {
+                                    if (response != null) {
+                                        logger.error { "Received repeated prompt response: ${event.response} (previous: $response). The last is used" }
+                                    }
+                                    response = event.response
+                                }
+
+                                is Event.SessionUpdateEvent -> {
+                                    clientOperations.notify(event.update, _meta)
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Throwable) {
+                        failure = e
+                    }
+                }
+
+                val promptSession = PromptSession(promptJob)
+                if (!_activePrompt.compareAndSet(null, promptSession)) {
+                    error("There is already active prompt execution")
+                }
+                try {
+                    promptJob.join()
+                    /*
+                     * A cancelled turn answers only after the session's cancel() returns: the response must follow
+                     * every aborted operation and every update, including those sent from cancel().
+                     */
+                    promptSession.awaitCancels()
+                    /*
+                     * The session's cancel() may stop the turn cooperatively, so its flow ends normally before the
+                     * SDK cancels the job. The client still cancelled the turn and must get the `cancelled` reason.
+                     */
+                    val isCancelled = promptJob.isCancelled || promptSession.isCancelRequested
+                    failure?.let { e ->
+                        if (!isCancelled) throw e
+                        logger.debug(e) { "Prompt turn failed after a cancel; answering as cancelled" }
+                    }
+                    response ?: PromptResponse(
+                        stopReason = if (isCancelled) StopReason.CANCELLED else StopReason.END_TURN
+                    )
+                } finally {
+                    // Only the turn frees its slot, so the next prompt can start only after this one has answered.
+                    _activePrompt.value = null
+                }
+            }
+        }
+
+        suspend fun cancel() {
+            /*
+             * Take the turn to cancel before notifying the session: the session's cancel() may suspend, and a turn
+             * that has already answered may be followed by the next one meanwhile, which this cancel must not touch.
+             */
+            val promptToCancel = _activePrompt.value?.takeIf { it.startCancel() }
+            try {
+                // notify AgentSession about upcoming cancellation, this way implementations can gracefully stop ongoing requests
+                agentSession.cancel()
+
+                if (promptToCancel != null) {
+                    logger.trace { "Cancelling prompt" }
+                    // we expect that all nested outgoing jobs will be cancelled automatically due to structured concurrency
+                    // -> prompt task
+                    //   <- [request] read file
+                    //   -> [response] read file
+                    //   <- [request] permissions
+                    //   |suspended|
+                    // cancelling the whole prompt should cancel all nested outgoing requests. These requests on CE will propagate cancellation to the other side
+                    promptToCancel.promptJob.cancel()
+                }
+            } finally {
+                promptToCancel?.finishCancel()
+            }
+        }
+    }
+
+    internal class NesSessionWrapper @OptIn(UnstableApi::class) constructor(
+        agent: Agent,
+        val nesSession: NesAgentSession,
+        protocol: Protocol
+    ) : BaseSessionWrapper(agent, protocol)
+
+    private val _clientInfo = CompletableDeferred<ClientInfo>()
+    private val _sessions = atomic(persistentMapOf<SessionId, SessionWrapper>())
+
+    private val _nesSessions = atomic(persistentMapOf<SessionId, NesSessionWrapper>())
+
+    internal fun getClientInfoOrThrow(): ClientInfo {
+        if (!_clientInfo.isCompleted) error("Agent is not initialized yet")
+        @OptIn(ExperimentalCoroutinesApi::class)
+        return _clientInfo.getCompleted()
+    }
+
+    init {
+        setHandlers(protocol)
+    }
+
+
+    /**
+     * Serves `initialize`.
+     *
+     * A request for another version is answered with v1 all the same: the payload is read with v1 types,
+     * the only shape this class has ever accepted, and negotiation answers with the version this runtime
+     * speaks
+     * ([version negotiation](https://agentclientprotocol.com/protocol/v2/initialization#version-negotiation)).
+     * A client that cannot speak the answer closes the connection, or retries with an agent for its own
+     * version installed on the same one.
+     */
+    private suspend fun initialize(params: InitializeRequest): InitializeResponse {
+        val clientInfo = ClientInfo(params.protocolVersion, params.clientCapabilities, params.clientInfo, params._meta)
+        _clientInfo.complete(clientInfo)
+
+        val negotiatedVersion = recordNegotiated(protocol, LATEST_PROTOCOL_VERSION)
+        val agentInfo = agentSupport.initialize(clientInfo)
+        if (agentInfo.protocolVersion != negotiatedVersion) {
+            logger.debug {
+                "AgentSupport returned protocol version ${agentInfo.protocolVersion}, but $negotiatedVersion was " +
+                    "negotiated with the client (requested ${params.protocolVersion}); the negotiated version is used"
+            }
+        }
+        return InitializeResponse(negotiatedVersion, agentInfo.capabilities, agentInfo.authMethods, agentInfo.implementation, agentInfo._meta)
+    }
+
+    /** A repeated `initialize` cannot move the connection: the version recorded first wins. */
+    private fun recordNegotiated(protocol: Protocol, negotiated: ProtocolVersion): ProtocolVersion {
+        val recorded = protocol.recordNegotiatedProtocolVersion(negotiated)
+        if (recorded != negotiated) {
+            logger.warn {
+                "Repeated initialize request would negotiate $negotiated, but this connection already speaks " +
+                    "protocol version $recorded; keeping $recorded"
+            }
+        }
+        return recorded
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun setHandlers(protocol: Protocol) {
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.Initialize) { params: InitializeRequest ->
+            return@setRequestHandler initialize(params)
+        }
+
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.Authenticate) { params: AuthenticateRequest ->
+            return@setRequestHandler agentSupport.authenticate(params.methodId, params._meta)
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.Logout) { params: LogoutRequest ->
+            return@setRequestHandler agentSupport.logout(params._meta)
+        }
+
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.AuthStatus) { params: AuthStatusRequest ->
+            return@setRequestHandler agentSupport.authStatus(params._meta)
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.ProvidersList) { params: ListProvidersRequest ->
+            return@setRequestHandler agentSupport.listProviders(params._meta)
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.ProvidersSet) { params: SetProvidersRequest ->
+            return@setRequestHandler agentSupport.setProvider(params.id, params.apiType, params.baseUrl, params.headers, params._meta)
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.ProvidersDisable) { params: DisableProvidersRequest ->
+            return@setRequestHandler agentSupport.disableProvider(params.id, params._meta)
+        }
+
+        // TODO: move batchSize to some global agent/client settings
+        val sessionListAdapter = SequenceToPaginatedResponseAdapter<SessionInfo, ListSessionsRequest, ListSessionsResponse>(batchSize = 10)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionList) { params: ListSessionsRequest ->
+            try {
+                return@setRequestHandler agentSupport.listSessions(params.cwd, params.additionalDirectories, params.cursor, params._meta)
+            } catch (_: SessionListPagesNotImplemented) {
+                return@setRequestHandler sessionListAdapter.next(
+                    params = params,
+                    sequenceFactory = { p -> agentSupport.listSessions(p.cwd, p.additionalDirectories, p._meta) },
+                    resultFactory = { _, batch, newCursor -> ListSessionsResponse(batch, newCursor) }
+                )
+            }
+        }
+
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionDelete) { params: DeleteSessionRequest ->
+            return@setRequestHandler agentSupport.deleteSession(params.sessionId, params._meta)
+        }
+
+        protocol.setRequestOutcomeHandler(AcpMethod.AgentMethods.V1.SessionNew) { params: NewSessionRequest ->
+            val sessionParameters = SessionCreationParameters(params.cwd, params.mcpServers, params.additionalDirectories, params._meta)
+            val created = createSession(sessionParameters) { agentSupport.createSession(it) }
+
+            @OptIn(UnstableApi::class)
+            return@setRequestOutcomeHandler created.mapResponse { session ->
+                NewSessionResponse(
+                    sessionId = session.sessionId,
+                    modes = session.asModeState(),
+                    models = session.asModelState(),
+                    configOptions = session.asConfigOptionsState()
+                )
+            }
+        }
+
+        protocol.setRequestOutcomeHandler(AcpMethod.AgentMethods.V1.SessionLoad) { params: LoadSessionRequest ->
+            val sessionParameters = SessionCreationParameters(params.cwd, params.mcpServers, params.additionalDirectories, params._meta)
+            val created = createSession(
+                sessionParameters,
+                beforeResponse = { session -> session.replayHistory() },
+            ) { agentSupport.loadSession(params.sessionId, sessionParameters) }
+            @OptIn(UnstableApi::class)
+            return@setRequestOutcomeHandler created.mapResponse { session ->
+                LoadSessionResponse(
+                    // maybe unify result of these two methods to have sessionId in both
+    //                sessionId = session.sessionId,
+                    modes = session.asModeState(),
+                    models = session.asModelState(),
+                    configOptions = session.asConfigOptionsState()
+                )
+            }
+        }
+
+        protocol.setRequestOutcomeHandler(AcpMethod.AgentMethods.V1.SessionResume) { params: ResumeSessionRequest ->
+            val sessionParameters = SessionCreationParameters(params.cwd, params.mcpServers, params.additionalDirectories, params._meta)
+            val created = createSession(sessionParameters) { agentSupport.resumeSession(params.sessionId, sessionParameters) }
+            return@setRequestOutcomeHandler created.mapResponse { session ->
+                ResumeSessionResponse(
+                    modes = session.asModeState(),
+                    models = session.asModelState()
+                )
+            }
+        }
+
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionSetMode) { params: SetSessionModeRequest ->
+            val session = getSessionOrThrow(params.sessionId)
+            return@setRequestHandler session.executeWithSession {
+                session.agentSession.setMode(params.modeId, params._meta)
+            }
+        }
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionSetModel) { params: SetSessionModelRequest ->
+            val session = getSessionOrThrow(params.sessionId)
+            return@setRequestHandler session.executeWithSession {
+                session.agentSession.setModel(params.modelId, params._meta)
+            }
+        }
+
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionPrompt) { params: PromptRequest ->
+            val session = getSessionOrThrow(params.sessionId)
+            return@setRequestHandler session.executeWithSession {
+                session.prompt(params.prompt, params._meta)
+            }
+        }
+
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.SessionCancel) { params: CancelNotification ->
+            val session = getSessionOrThrow(params.sessionId)
+            session.executeWithSession {
+                session.cancel()
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionClose) { params: CloseSessionRequest ->
+            val session = getSessionOrThrow(params.sessionId)
+            val response = session.executeWithSession {
+                session.agentSession.close(params._meta)
+            }
+            _sessions.update { it.remove(params.sessionId) }
+            return@setRequestHandler response
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestOutcomeHandler(AcpMethod.AgentMethods.V1.SessionFork) { params: ForkSessionRequest ->
+            val sessionParameters = SessionCreationParameters(params.cwd, params.mcpServers, params.additionalDirectories, params._meta)
+            val created = createSession(sessionParameters) { agentSupport.forkSession(params.sessionId, sessionParameters) }
+            return@setRequestOutcomeHandler created.mapResponse { session ->
+                ForkSessionResponse(
+                    sessionId = session.sessionId,
+                    modes = session.asModeState(),
+                    models = session.asModelState(),
+                    configOptions = session.asConfigOptionsState()
+                )
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestOutcomeHandler(AcpMethod.AgentMethods.V1.SessionResume) { params: ResumeSessionRequest ->
+            val sessionParameters = SessionCreationParameters(params.cwd, params.mcpServers, params.additionalDirectories, params._meta)
+            val created = createSession(sessionParameters) { agentSupport.resumeSession(params.sessionId, sessionParameters) }
+            return@setRequestOutcomeHandler created.mapResponse { session ->
+                ResumeSessionResponse(
+                    modes = session.asModeState(),
+                    models = session.asModelState(),
+                    configOptions = session.asConfigOptionsState()
+                )
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.SessionSetConfigOption) { params: SetSessionConfigOptionRequest ->
+            val session = getSessionOrThrow(params.sessionId)
+            return@setRequestHandler session.executeWithSession {
+                session.agentSession.setConfigOption(params.configId, params.value, params._meta)
+            }
+        }
+
+        // NES handlers
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.NesStart) { params: StartNesRequest ->
+            val nesSession = agentSupport.createNesSession(params)
+            val wrapper = NesSessionWrapper(
+                this@Agent,
+                nesSession,
+                protocol
+            )
+            _nesSessions.update { it.put(nesSession.nesSessionId, wrapper) }
+            return@setRequestHandler StartNesResponse(nesSession.nesSessionId)
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.NesSuggest) { params: SuggestNesRequest ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            return@setRequestHandler wrapper.executeWithSession {
+                wrapper.nesSession.suggest(params)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setRequestHandler(AcpMethod.AgentMethods.V1.NesClose) { params: CloseNesRequest ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            val response = wrapper.executeWithSession {
+                wrapper.nesSession.close(params._meta)
+            }
+            _nesSessions.update { it.remove(params.sessionId) }
+            return@setRequestHandler response
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.NesAccept) { params: AcceptNesNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.accept(params.id, params._meta)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.NesReject) { params: RejectNesNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.reject(params.id, params.reason, params._meta)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.DocumentDidOpen) { params: DidOpenDocumentNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.didOpen(params)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.DocumentDidChange) { params: DidChangeDocumentNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.didChange(params)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.DocumentDidClose) { params: DidCloseDocumentNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.didClose(params)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.DocumentDidSave) { params: DidSaveDocumentNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.didSave(params)
+            }
+        }
+
+        @OptIn(UnstableApi::class)
+        protocol.setNotificationHandler(AcpMethod.AgentMethods.V1.DocumentDidFocus) { params: DidFocusDocumentNotification ->
+            val wrapper = getNesSessionOrThrow(params.sessionId)
+            wrapper.executeWithSession {
+                wrapper.nesSession.didFocus(params)
+            }
+        }
+    }
+
+    private suspend fun createSession(
+        sessionParameters: SessionCreationParameters,
+        beforeResponse: suspend (AgentSession) -> Unit = {},
+        sessionFactory: suspend (SessionCreationParameters) -> AgentSession,
+    ): RequestOutcome<AgentSession> {
+        val session = sessionFactory(sessionParameters)
+        val clientInfo = getClientInfoOrThrow()
+
+        val sessionWrapper = SessionWrapper(
+            this,
+            session,
+            RemoteClientSessionOperations(protocol, session.sessionId, clientInfo.capabilities),
+            protocol
+        )
+
+        _sessions.update {
+            it.put(session.sessionId, sessionWrapper)
+        }
+
+        try {
+            sessionWrapper.executeWithSession { beforeResponse(session) }
+        } catch (t: Throwable) {
+            _sessions.update { sessions ->
+                if (sessions[session.sessionId] === sessionWrapper) sessions.remove(session.sessionId) else sessions
+            }
+            throw t
+        }
+
+        return RequestOutcome(
+            response = session,
+            afterResponse = { sessionWrapper.executeWithSession { session.postInitialize() } },
+        )
+    }
+
+    private fun getSessionOrThrow(sessionId: SessionId): SessionWrapper = _sessions.value[sessionId] ?: acpFail("Session $sessionId not found")
+
+    private fun getNesSessionOrThrow(sessionId: SessionId): NesSessionWrapper = _nesSessions.value[sessionId] ?: acpFail("NES session $sessionId not found")
+}
+
+
+internal class SessionWrapperContextElement(val sessionWrapper: Agent.BaseSessionWrapper) : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<SessionWrapperContextElement>
+}
+
+internal fun Agent.BaseSessionWrapper.asContextElement() = SessionWrapperContextElement(this)
+
+public val CoroutineContext.agent: Agent
+    get() = this[SessionWrapperContextElement.Key]?.sessionWrapper?.agent ?: error("No agent data found in context")
+/**
+ * Returns client info associated with the current protocol. Throws an exception if the agent is still not initialized from the client side.
+ */
+public val CoroutineContext.clientInfo: ClientInfo
+    get() = agent.getClientInfoOrThrow()
+
+/**
+ * Returns a remote client connected to the counterpart via the current protocol.
+ * Only available for chat sessions. NES sessions do not have access to client operations.
+ *
+ * @throws IllegalStateException if called from a NES session context or outside a session context
+ */
+public val CoroutineContext.client: ClientSessionOperations
+    get() {
+        val wrapper = this[SessionWrapperContextElement.Key]?.sessionWrapper
+            ?: error("No session found in context")
+        return (wrapper as? Agent.SessionWrapper)?.clientOperations
+            ?: error("Client operations are not available for NES sessions. Only chat sessions have access to client operations.")
+    }
